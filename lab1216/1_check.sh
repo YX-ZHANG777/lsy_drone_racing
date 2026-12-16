@@ -11,3 +11,5 @@ grep -E '^file|^control_mode' config/level3.toml
 echo "======== 测试控制器能不能加载："
 if command -v pixi >/dev/null; then PY="pixi run -e deploy python"; else PY=python; fi
 $PY -c "import lsy_drone_racing.control.race_ppo as m; print('OK 没问题')" || echo "!!!!!!!! 出错了：拍照"
+echo "======== 测试记录脚本能不能加载："
+$PY -c "import ast; ast.parse(open('lab1216/deploy_log.py').read()); print('OK 没问题')"
