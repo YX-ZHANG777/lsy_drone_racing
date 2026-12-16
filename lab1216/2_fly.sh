@@ -4,4 +4,4 @@
 cd "$(dirname "$0")/.." || exit 1
 mkdir -p lab1216/logs
 if command -v pixi >/dev/null; then PY="pixi run -e deploy python"; else PY=python; fi
-$PY lab1216/deploy_log.py --config "${1:-level3.toml}" 2>&1 | tee -a lab1216/logs/terminal.txt
+$PY -u lab1216/deploy_log.py --config "${1:-level3.toml}" 2>&1 | tee -a lab1216/logs/terminal.txt
