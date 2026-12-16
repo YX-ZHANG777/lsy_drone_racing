@@ -31,6 +31,10 @@ _N_INST = [0]  # controller instances created in this process (unique log names)
 # the delay is estimated online (delay_est.py); RL_DELAY_FIX=steps fixes it instead (diagnosis only)
 RL_DELAY_FIX = os.environ.get("RL_DELAY_FIX", "")
 ARX_FILE = Path(__file__).parent / "delay_arx.npz"
+# policy input only: the target gate is shown PASS_SHIFT m further along its passing direction, so the policy
+# pokes clearly through the gate plane before turning (the filter and the pass check use the true pose).
+# Real flights 12/09: tight reversals crossed the plane by only 1-2 cm, 3 of 13 missed it (+0.65 s each).
+PASS_SHIFT = float(os.environ.get("RL_PASS_SHIFT", "0"))
 USE_CBF = os.environ.get("RL_CBF", "1") == "1"  # pole safety filter (control barrier function)
 F.CBF["gate_posts"] = os.environ.get("RL_POSTS", "1") == "1"  # gate side bars as barrier cylinders
 
@@ -108,6 +112,7 @@ class RacePPO(Controller):
         self.last_act = self.w["act_offset"].copy()[None]
         self.prev_vel = np.asarray(obs["vel"], dtype=np.float64)[None]
         self._done = False
+        self._corr = np.zeros(1)
         self._log, self._log_ep = [], 0
         _N_INST[0] += 1
         self._log_name = f"{RL_LOG}_{os.getpid()}_{_N_INST[0]}"
@@ -131,12 +136,13 @@ class RacePPO(Controller):
             self.d_hat = float(RL_DELAY_FIX) if RL_DELAY_FIX else self.est.update(obs)
             ob, pv = self.predictor.predict({k: (v.astype(np.float64) if k in ("pos", "vel", "quat", "ang_vel") else v)
                                              for k, v in ob.items()}, pv, self.d_hat)
+        ob_pol = self._shift_target(ob) if PASS_SHIFT > 0 else ob
         if self.ver == 5:
             d_in = self.d_hat if self.pred else RL_DELAY_MS / 20.0  # online estimate when predicting
-            x = F.features_v5(ob, self.last_act, pv, np, np.array([VLIM]), np.array([d_in]))
+            x = F.features_v5(ob_pol, self.last_act, pv, np, np.array([VLIM]), np.array([d_in]))
         else:
             feat = {1: F.features, 2: F.features_v2, 3: F.features_v3, 4: F.features_v4, 6: F.features_v6}[self.ver]
-            x = feat(ob, self.last_act, pv, np, np.array([VLIM]))
+            x = feat(ob_pol, self.last_act, pv, np, np.array([VLIM]))
         a = np.clip(self._mean(x), -1.0, 1.0)
         self.last_act = a
         self.prev_vel = ob_meas["vel"].astype(np.float64)
@@ -144,7 +150,7 @@ class RacePPO(Controller):
             if F.CBF["lag_acc"] > 0:  # current acceleration from attitude + thrust state
                 thr = self.predictor.thr if self.pred else np.array([F.CBF["mass"] * 9.81])
                 ob = {**ob, "acc": F.att_acc(ob["quat"], thr, F.CBF["mass"], np)}
-            cmd, _ = F.scale_action_v2_safe(a, ob, self.thrust_min, self.thrust_max, np)
+            cmd, self._corr = F.scale_action_v2_safe(a, ob, self.thrust_min, self.thrust_max, np)
         elif self.ver >= 2:
             cmd = F.scale_action_v2(a, F.frame_yaw(ob, np), self.thrust_min, self.thrust_max, np)
         else:
@@ -155,18 +161,36 @@ class RacePPO(Controller):
         if RL_LOG:
             import time
             o = ob_meas
-            self._log.append((time.perf_counter(), o["pos"][0], o["quat"][0], o["vel"][0], o["ang_vel"][0], cmd[0], self.d_hat))
+            self._log.append((time.perf_counter(), o["pos"][0], o["quat"][0], o["vel"][0], o["ang_vel"][0], cmd[0], self.d_hat,
+                              a[0], float(np.ravel(self._corr)[0]), int(np.ravel(o["n_gates_passed"])[0]),
+                              o["gates_pos"][0], o["gates_quat"][0], o["obstacles_pos"][0],
+                              o["gates_visited"][0], o["obstacles_visited"][0]))
             if len(self._log) % 50 == 0:
                 self._save_log()
         return cmd[0].astype(np.float32)
+
+    @staticmethod
+    def _shift_target(ob):
+        """Copy of the observation with the current target gate moved PASS_SHIFT along its passing direction."""
+        k = int(np.ravel(ob["n_gates_passed"])[0])
+        seq = np.asarray(ob["gate_sequence"])[0]
+        if k < 0 or k >= len(seq):
+            return ob
+        g, d = int(seq[k]), float(np.asarray(ob["gate_sequence_direction"])[0, k])
+        n = F.quat_to_rotmat(np.asarray(ob["gates_quat"])[:, g], np)[0, :, 0]
+        gp = np.array(ob["gates_pos"], dtype=np.asarray(ob["gates_pos"]).dtype, copy=True)
+        gp[0, g] = gp[0, g] + PASS_SHIFT * d * n
+        return {**ob, "gates_pos": gp}
 
     def _save_log(self):
         """Write the log of this episode: time, measured state and the command sent."""
         if not self._log:
             return
-        t, pos, quat, vel, angv, cmd, d_hat = (np.array(v) for v in zip(*self._log))
-        np.savez(f"{self._log_name}_ep{self._log_ep}.npz", t=t, pos=pos, quat=quat, vel=vel, ang_vel=angv, cmd=cmd,
-                 d_hat=d_hat)
+        # also the track as observed (gates / obstacles, visibility), progress, the raw policy action and the
+        # safety-filter correction (m/s^2) -> real flights can be replayed and diagnosed offline
+        keys = ("t", "pos", "quat", "vel", "ang_vel", "cmd", "d_hat", "act", "filt_corr", "n_gates_passed",
+                "gates_pos", "gates_quat", "obstacles_pos", "gates_visited", "obstacles_visited")
+        np.savez(f"{self._log_name}_ep{self._log_ep}.npz", **{k: np.array(v) for k, v in zip(keys, zip(*self._log))})
 
     def step_callback(self, action, obs, reward, terminated, truncated, info) -> bool:
         return self._done
